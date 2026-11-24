@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { checkRateLimit } from "./rate-limit";
+import { checkRateLimit, peekRateLimit } from "./rate-limit";
 
 describe("rate limit", () => {
   afterEach(() => {
@@ -39,6 +39,34 @@ describe("rate limit", () => {
     expect(await checkRateLimit({ ...options, amount: 60 })).toMatchObject({ allowed: true, remaining: 40 });
     expect(await checkRateLimit({ ...options, amount: 40 })).toMatchObject({ allowed: true, remaining: 0 });
     expect(await checkRateLimit({ ...options, amount: 1 })).toMatchObject({ allowed: false });
+  });
+
+  it("peeks at a budget without consuming it", async () => {
+    vi.stubEnv("NODE_ENV", "test");
+    vi.stubEnv("UPSTASH_REDIS_REST_URL", "");
+    vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", "");
+    const options = {
+      identifier: randomUUID(),
+      limit: 100,
+      namespace: `peek-${randomUUID()}`,
+      windowMs: 60_000,
+    };
+
+    expect(await peekRateLimit({ ...options, amount: 60 })).toMatchObject({
+      allowed: true,
+      remaining: 40,
+    });
+    // A second peek must not have consumed the first 60 units.
+    expect(await peekRateLimit({ ...options, amount: 60 })).toMatchObject({
+      allowed: true,
+      remaining: 40,
+    });
+
+    await checkRateLimit({ ...options, amount: 60 });
+    expect(await peekRateLimit({ ...options, amount: 50 })).toMatchObject({
+      allowed: false,
+      remaining: 0,
+    });
   });
 
   it("isolates counters by namespace", async () => {
@@ -118,5 +146,39 @@ describe("rate limit", () => {
     expect(command[0]).toBe("EVAL");
     expect(command[3]).toMatch(/^audio-transcription:redis-test:/);
     expect(command[3]).not.toContain("203.0.113.12");
+  });
+
+  it("peeks distributed budgets with a read-only pipeline", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("RATE_LIMIT_HASH_SECRET", "independent-rate-limit-secret");
+    vi.stubEnv("UPSTASH_REDIS_REST_URL", "https://redis.example.com/");
+    vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", "test-token");
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([{ result: "40" }, { result: 30_000 }]), {
+        headers: { "Content-Type": "application/json" },
+        status: 200,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(peekRateLimit({
+      identifier: "203.0.113.14",
+      limit: 100,
+      namespace: "redis-peek",
+      windowMs: 60_000,
+      amount: 60,
+    })).resolves.toMatchObject({
+      allowed: true,
+      available: true,
+      remaining: 0,
+      retryAfterSeconds: 30,
+    });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("https://redis.example.com/pipeline");
+    const commands = JSON.parse(String(init.body)) as string[][];
+    expect(commands[0][0]).toBe("GET");
+    expect(commands[1][0]).toBe("PTTL");
   });
 });

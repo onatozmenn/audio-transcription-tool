@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@audio/encode-opus": "^1.3.2",
     "@huggingface/transformers": "^3.8.1",
     "@radix-ui/react-select": "^2.3.3",
     "@vercel/blob": "^2.6.1",

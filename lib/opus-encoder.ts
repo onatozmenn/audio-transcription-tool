@@ -320,3 +320,117 @@ export async function encodeFloat32ToOpusOgg(
 
   return new Blob([out], { type: "audio/ogg" });
 }
+
+// ─── WASM fallback (Safari / any browser without WebCodecs Opus) ─────────────
+
+export type OpusEncoderBackend = "webcodecs" | "wasm";
+
+let cachedOpusBackend: { sampleRate: number; backend: OpusEncoderBackend | null } | null = null;
+
+/**
+ * Safari did not ship WebCodecs Opus encoding (and before Safari 26, no
+ * AudioEncoder at all). The WASM libopus fallback makes the fast compressed
+ * path available on every mobile browser, which is the difference between
+ * uploading ~92 MB of WAV and ~6 MB of Opus for a 47-minute recording.
+ */
+async function probeWasmOpusEncoding(sampleRate: number): Promise<boolean> {
+  try {
+    const { default: createOpusStreamEncoder } = await import("@audio/encode-opus");
+    const encoder = await createOpusStreamEncoder({
+      sampleRate,
+      channels: 1,
+      bitrate: 16,
+      application: "voip",
+      complexity: 4,
+    });
+
+    try {
+      const probe = new Float32Array(Math.max(1, Math.round(sampleRate / 2)));
+      const head = encoder.encode([probe]);
+      const tail = encoder.flush();
+      return head.length + tail.length > 100;
+    } finally {
+      encoder.free();
+    }
+  } catch (error) {
+    console.warn("WASM Opus probe failed:", error);
+    return false;
+  }
+}
+
+/**
+ * Pick the fastest Opus backend this browser can actually use. WebCodecs is
+ * preferred because it is native; libopus WASM covers Safari and older
+ * browsers. The probe result is cached for the page lifetime.
+ */
+export async function getOpusEncoderBackend(
+  sampleRate = 16_000,
+): Promise<OpusEncoderBackend | null> {
+  if (cachedOpusBackend && cachedOpusBackend.sampleRate === sampleRate) {
+    return cachedOpusBackend.backend;
+  }
+
+  let backend: OpusEncoderBackend | null = null;
+  if (await probeOpusOggEncoding(sampleRate)) {
+    backend = "webcodecs";
+  } else if (await probeWasmOpusEncoding(sampleRate)) {
+    backend = "wasm";
+  }
+
+  if (backend) {
+    cachedOpusBackend = { sampleRate, backend };
+  }
+  return backend;
+}
+
+/**
+ * Encode via libopus WASM. The library resamples to 48 kHz internally, so a
+ * 16 kHz mono buffer is accepted directly. Feed it in 30-second blocks so a
+ * long chunk does not allocate the whole 48 kHz signal at once on mobile.
+ */
+export async function encodeFloat32ToOpusOggWasm(
+  samples: Float32Array,
+  sampleRate: number,
+  bitrate = 16_000,
+): Promise<Blob> {
+  if (samples.length === 0) {
+    throw new Error("Cannot encode empty audio.");
+  }
+
+  const { default: createOpusStreamEncoder } = await import("@audio/encode-opus");
+  const encoder = await createOpusStreamEncoder({
+    sampleRate,
+    channels: 1,
+    bitrate: Math.max(6, Math.round(bitrate / 1_000)),
+    application: "voip",
+    complexity: 4,
+  });
+
+  const parts: BlobPart[] = [];
+  const blockSamples = Math.max(1, Math.round(sampleRate * 30));
+
+  try {
+    for (let start = 0; start < samples.length; start += blockSamples) {
+      parts.push(encoder.encode([samples.subarray(start, start + blockSamples)]) as unknown as BlobPart);
+      // Yield between blocks so a long chunk does not freeze the page while
+      // libopus works through the audio.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    parts.push(encoder.flush() as unknown as BlobPart);
+  } finally {
+    encoder.free();
+  }
+
+  return new Blob(parts, { type: "audio/ogg" });
+}
+
+export function encodeFloat32ToOpusOggWithBackend(
+  samples: Float32Array,
+  sampleRate: number,
+  backend: OpusEncoderBackend,
+  bitrate = 16_000,
+): Promise<Blob> {
+  return backend === "wasm"
+    ? encodeFloat32ToOpusOggWasm(samples, sampleRate, bitrate)
+    : encodeFloat32ToOpusOgg(samples, sampleRate, bitrate);
+}

@@ -18,7 +18,7 @@ import {
   TRANSCRIPTION_SESSION_TTL_MS,
   verifyTranscriptionSessionToken,
 } from "@/lib/transcription-session";
-import { checkRateLimit } from "@/lib/rate-limit";
+import { checkRateLimit, peekRateLimit } from "@/lib/rate-limit";
 
 // Long-audio chunks can take ~20-40s on Groq (fetch blob → transcribe → return).
 // Default Vercel function timeout (10s hobby / 15s pro) is not enough — bump
@@ -238,17 +238,26 @@ async function buildGroqFormData(req: Request): Promise<GroqRequest | NextRespon
   return { audioBytes: fileEntry.size, cleanupBlobUrl: null, formData: groqFormData, sessionToken };
 }
 
-async function enforceDailyAudioBudget(
+function getDailyAudioBudgets(ip: string, audioBytes: number) {
+  return [
+    { identifier: ip, limit: DAILY_AUDIO_BYTES_PER_IP, namespace: "audio-bytes-ip", amount: audioBytes },
+    {
+      identifier: "global",
+      limit: DAILY_AUDIO_BYTES_GLOBAL,
+      namespace: "audio-bytes-global",
+      amount: audioBytes,
+    },
+  ];
+}
+
+async function assertDailyAudioBudget(
   ip: string,
   audioBytes: number,
 ): Promise<NextResponse | null> {
-  const budgets = [
-    { identifier: ip, limit: DAILY_AUDIO_BYTES_PER_IP, namespace: "audio-bytes-ip" },
-    { identifier: "global", limit: DAILY_AUDIO_BYTES_GLOBAL, namespace: "audio-bytes-global" },
-  ];
-
-  for (const budget of budgets) {
-    const result = await checkRateLimit({ ...budget, amount: audioBytes, windowMs: DAY_MS });
+  for (const budget of getDailyAudioBudgets(ip, audioBytes)) {
+    // Peek only: a request that Groq rejects (429/timeout) must not consume
+    // the daily allowance. The successful charges are recorded below.
+    const result = await peekRateLimit({ ...budget, windowMs: DAY_MS });
     if (!result.available) {
       return jsonError("Rate limit service is temporarily unavailable.", 503, {
         "Retry-After": String(result.retryAfterSeconds),
@@ -264,6 +273,18 @@ async function enforceDailyAudioBudget(
   }
 
   return null;
+}
+
+async function recordDailyAudioUsage(ip: string, audioBytes: number): Promise<void> {
+  for (const budget of getDailyAudioBudgets(ip, audioBytes)) {
+    try {
+      await checkRateLimit({ ...budget, windowMs: DAY_MS });
+    } catch (error) {
+      // The transcript is already ready; a failed accounting write must not
+      // turn a successful transcription into an error.
+      console.error("Daily audio budget update failed:", error);
+    }
+  }
 }
 
 export async function POST(req: Request) {
@@ -325,7 +346,7 @@ export async function POST(req: Request) {
         ? jsonError("This upload session has been used too many times. Please start again.", 429, {
             "X-Audio-Quota": "chunk-token-uses",
           })
-        : await enforceDailyAudioBudget(ip, groqRequest.audioBytes);
+        : await assertDailyAudioBudget(ip, groqRequest.audioBytes);
     if (quotaResponse) {
       if (groqRequest.cleanupBlobUrl) {
         await del(groqRequest.cleanupBlobUrl).catch((cleanupError) => {
@@ -359,6 +380,10 @@ export async function POST(req: Request) {
             : "Cloud transcription could not process this audio.";
       return jsonError(message, status, retryAfter ? { "Retry-After": retryAfter } : {});
     }
+
+    // Charge the byte budget only once Groq has accepted the audio. Charging
+    // before the call made every retry consume the daily quota again.
+    await recordDailyAudioUsage(ip, groqRequest.audioBytes);
 
     let data: unknown;
     try {

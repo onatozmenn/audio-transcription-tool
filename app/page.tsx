@@ -20,8 +20,9 @@ import {
   TRANSCRIPTION_SESSION_HEADER,
 } from "@/lib/cloud-transcription";
 import {
-  encodeFloat32ToOpusOgg,
-  probeOpusOggEncoding,
+  encodeFloat32ToOpusOggWithBackend,
+  getOpusEncoderBackend,
+  type OpusEncoderBackend,
 } from "@/lib/opus-encoder";
 import { APP_COPY, type AppCopy, type AppLocale } from "@/lib/app-copy";
 
@@ -162,7 +163,10 @@ const CLOUD_CHUNK_DURATION_S = IS_PUBLIC_BLOB_MODE ? 600 : 110;
 // spend too long in the "uploaded, now transcribing" phase and appear stuck at
 // roughly 70% progress. Force the long-file path back through chunking.
 const MAX_DIRECT_CLOUD_AUDIO_SECONDS = CLOUD_CHUNK_DURATION_S;
-const DIRECT_OPUS_CHUNK_DURATION_S = 240;
+// Opus is ~10× smaller than PCM. With the WASM fallback it is available on
+// every mobile browser, so 5-minute chunks keep the request count low without
+// approaching the 4.5 MB FormData ceiling (~600 KB per chunk at 16 kbps).
+const DIRECT_OPUS_CHUNK_DURATION_S = 300;
 const DIRECT_PCM_CHUNK_DURATION_S = 90;
 // Vercel serverless functions enforce a 4.5 MB request body limit.
 // Keep well under that ceiling so the FormData wrapper + field names
@@ -1594,11 +1598,9 @@ export default function Home() {
           let sourceSamplesPerChunk = 0;
           let targetSamplesPerChunk = 0;
           const useDirectFormDataUpload = USE_DIRECT_FORM_DATA_UPLOAD;
-          // Probe a real 0.5s encode before choosing the chunk format. The
-          // constructor check alone does not prove that mono 16 kHz Opus is
-          // usable, and the session pathname extension must match the bytes we
-          // upload.
-          const useOpusEncoding = await probeOpusOggEncoding(TARGET_SAMPLE_RATE);
+          // Only needed on the chunked path. Probing here would make small
+          // files pay for loading the Opus fallback they never use.
+          let opusBackend: OpusEncoderBackend | null = null;
           const canAttemptSingleUpload = file.size <= MAX_SAFE_FORMDATA_UPLOAD_BYTES;
           let detectedDurationSeconds: number | null = null;
 
@@ -1630,6 +1632,9 @@ export default function Home() {
                 ? copy.longRecording
                 : copy.preparingUpload,
             );
+            // WebCodecs is preferred; libopus WASM is the fallback for Safari
+            // and older browsers. If both fail we keep the proven WAV path.
+            opusBackend = await getOpusEncoderBackend(TARGET_SAMPLE_RATE);
             setStatus("decoding"); // visually update
             const audioBuffer = await decodeAudioBufferForCloudChunking(file);
             if (requestId !== activeRequestIdRef.current) return;
@@ -1642,15 +1647,15 @@ export default function Home() {
             setAudioDurationSeconds(Math.max(1, Math.round(audioDuration)));
 
             // Keep each WAV chunk safely below the server body limit.
-            // When WebCodecs Opus is available we compress ~10× on the fly,
-            // so the per-chunk size budget is dominated by audio duration
-            // rather than raw PCM bytes.
-            const preferredChunkDurationSeconds = useOpusEncoding
+            // When Opus is available we compress ~10× on the fly, so the
+            // per-chunk size budget is dominated by audio duration rather than
+            // raw PCM bytes.
+            const preferredChunkDurationSeconds = opusBackend
               ? DIRECT_OPUS_CHUNK_DURATION_S
               : DIRECT_PCM_CHUNK_DURATION_S;
             const desiredTargetSamplesPerChunk =
               preferredChunkDurationSeconds * TARGET_SAMPLE_RATE;
-            const maxTargetSamplesPerChunk = useOpusEncoding
+            const maxTargetSamplesPerChunk = opusBackend
               ? desiredTargetSamplesPerChunk
               : Math.max(1, Math.floor((MAX_CLOUD_CHUNK_UPLOAD_BYTES - 44) / 2));
             targetSamplesPerChunk = Math.max(
@@ -1676,7 +1681,7 @@ export default function Home() {
             setLoadingDetail(copy.startingSecureSession);
             const directSessionFileName =
               decodedAudioBuffer !== null
-                ? useOpusEncoding
+                ? opusBackend
                   ? "chunk.ogg"
                   : "chunk.wav"
                 : file.name;
@@ -1716,7 +1721,7 @@ export default function Home() {
               (error.message === copy.errors.cloudRequestFailed(400) ||
                 error.message === copy.errors.cloudRequestFailed(415) ||
                 error.message === copy.errors.cloudRequestFailed(422));
-            let opusEnabled = useOpusEncoding;
+            let activeOpusBackend = opusBackend;
 
             let combinedText = "";
             const combinedSegments: TranscriptSegment[] = [];
@@ -1736,6 +1741,21 @@ export default function Home() {
 
             for (let i = 0; i < totalCloudChunks; i++) {
               if (abortControllerRef.current?.signal.aborted) break;
+
+              setLoadingDetail(
+                totalCloudChunks > 1
+                  ? copy.preparingChunk(i + 1, totalCloudChunks)
+                  : copy.preparingAudio,
+              );
+              setProcessedChunks(i);
+              setProgress((prev) => {
+                const next = (i / totalCloudChunks) * 100;
+                return next > prev ? next : prev;
+              });
+              // Let React paint the chunk label before the synchronous parts
+              // of WASM Opus encoding start.
+              await new Promise((resolve) => window.setTimeout(resolve, 0));
+              if (requestId !== activeRequestIdRef.current) return;
 
               const isChunkedUpload = decodedAudioBuffer !== null;
               let chunkPcm: Float32Array | null = null;
@@ -1769,32 +1789,24 @@ export default function Home() {
                 chunkOffsetS = chunkStartSample / sourceSampleRate;
 
                 pieces = encodeWavPieces(chunkData, chunkOffsetS);
-                if (opusEnabled) {
+                if (activeOpusBackend) {
                   try {
                     pieces = [{
-                      blob: await encodeFloat32ToOpusOgg(chunkData, TARGET_SAMPLE_RATE),
+                      blob: await encodeFloat32ToOpusOggWithBackend(
+                        chunkData,
+                        TARGET_SAMPLE_RATE,
+                        activeOpusBackend,
+                      ),
                       fileName: "chunk.ogg",
                       offsetS: chunkOffsetS,
                     }];
                   } catch (opusError) {
                     console.warn("Opus encoding failed, falling back to WAV:", opusError);
-                    opusEnabled = false;
+                    activeOpusBackend = null;
                   }
                 }
               }
 
-              setLoadingDetail(
-                totalCloudChunks > 1
-                  ? copy.preparingChunk(i + 1, totalCloudChunks)
-                  : copy.preparingAudio,
-              );
-              setProcessedChunks(i);
-              setProgress((prev) => {
-                const next = (i / totalCloudChunks) * 100;
-                return next > prev ? next : prev;
-              });
-
-              if (requestId !== activeRequestIdRef.current) return;
               for (const piece of pieces) {
                 let result: CloudTranscribeResponse;
                 try {
@@ -1810,7 +1822,7 @@ export default function Home() {
                   // for this and every later chunk instead of failing the job.
                   if (piece.fileName === "chunk.ogg" && chunkPcm && isOpusRejectedError(pieceError)) {
                     console.warn("Opus chunk rejected, re-sending as WAV:", pieceError);
-                    opusEnabled = false;
+                    activeOpusBackend = null;
                     for (const wavPiece of encodeWavPieces(chunkPcm, chunkOffsetS)) {
                       appendResult(
                         await transcribeDirectFormDataBlob(
@@ -1859,7 +1871,7 @@ export default function Home() {
           // file extension.
           const isChunkedCloudUpload = decodedAudioBuffer !== null;
           const sessionFileName = isChunkedCloudUpload
-            ? useOpusEncoding
+            ? opusBackend
               ? "chunk.ogg"
               : "chunk.wav"
             : file.name;
@@ -1906,11 +1918,12 @@ export default function Home() {
               // Prefer Opus (≈10× smaller than PCM WAV). Fall back to WAV
               // if the browser lacks WebCodecs or the encoder throws at
               // runtime — either way the resulting Blob is accepted by Groq.
-              if (useOpusEncoding) {
+              if (opusBackend) {
                 try {
-                  uploadBlob = await encodeFloat32ToOpusOgg(
+                  uploadBlob = await encodeFloat32ToOpusOggWithBackend(
                     chunkData,
                     TARGET_SAMPLE_RATE,
+                    opusBackend,
                   );
                 } catch (opusError) {
                   console.warn(
